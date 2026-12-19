@@ -1029,7 +1029,7 @@ async function saveReview(pid){
 }
 function msgFor(r,p,vlist){
   const nm=p.name||"", dt=dmyIso(r.event_date);
-  if(r.kind==="vaccine") return `Navjeevan Hospital: Reminder – ${nm}'s vaccination (${vlist}) is due on ${dt}. Please visit. Ph: 040-2955 1525\n\nనవజీవన్ హాస్పిటల్: ${nm} కి ${dt} న టీకా (${vlist}) వేయించాలి. దయచేసి రండి.`;
+  if(r.kind==="vaccine") return `Navjeevan Hospital: Reminder – ${nm}'s vaccination (${vlist}) is due on ${dt}. Please visit the hospital. Ph: 040-2955 1525\n\nనవజీవన్ హాస్పిటల్: ${nm} కి ${dt} న టీకా (${vlist}) వేయించాలి. దయచేసి హాస్పిటల్‌కు రండి.`;
   return `Navjeevan Hospital: Reminder – ${nm}'s review visit with Dr. Sudhir Charles is on ${dt}. Ph: 040-2955 1525\n\nనవజీవన్ హాస్పిటల్: ${nm} ని ${dt} న మళ్ళీ డాక్టర్‌కి చూపించాలి.`;
 }
 let remRows=[];
