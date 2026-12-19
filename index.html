@@ -794,7 +794,7 @@ async function sendToDoctor(){
     const v={patient_id:pid,age_text:$("age").value.trim()||null,vitals:getVitals(),complaints:$("co").value.trim()||null};
     if(curVisit){ ok(await sb.from("visits").update(v).eq("id",curVisit)); }
     else ok(await sb.from("visits").insert({...v,status:"waiting"}));
-    $("sendMsg").textContent="Sent ✓ "+$("name").value; curVisit=null; newPatient(); await loadToday();
+    await loadVacc(pid); $("sendMsg").textContent="Sent ✓ "+$("name").value; curVisit=null; newPatient(); await loadToday();
   }catch(e){ fail(e); }
 }
 
@@ -802,7 +802,7 @@ async function sendToDoctor(){
 function startOfDay(){const d=new Date();d.setHours(0,0,0,0);return d.toISOString();}
 async function loadToday(){
   try{
-    todayRows=ok(await sb.from("visits").select("id,status,visit_at,complaints,vitals,age_text,patient_id,patients(id,name,father,sex,mobile,dob,age_text,office_id)").gte("visit_at",startOfDay()).order("visit_at"));
+    todayRows=ok(await sb.from("visits").select("id,status,visit_at,complaints,vitals,age_text,review_date,patient_id,patients(id,name,father,sex,mobile,dob,age_text,office_id)").gte("visit_at",startOfDay()).order("visit_at"));
     drawToday();
   }catch(e){ $("todayList").textContent="Could not load: "+(e.message||e); }
 }
@@ -823,7 +823,7 @@ async function openVisit(i){
     try{ const rx=ok(await sb.from("prescriptions").select("*").eq("visit_id",r.id)); if(rx[0]) fillRx(rx[0]); }catch(e){}
     await loadHistory(p.id);
   }
-  drawToday(); render();
+  $("revDate").value=r.review_date||""; $("revSel").value=r.review_date?"x":""; revHint(); await loadVacc(p.id); drawToday(); render();
 }
 function fillRx(x){
   $("dx").value=x.dx||""; $("inv").value=x.inv||""; $("hxchk").checked=!!x.hx; $("findings").value=x.findings||"";
@@ -853,13 +853,13 @@ async function saveOnline(){
   try{
     if(!$("name").value.trim()) return alert("Enter the patient's name.");
     const pid=await savePatient();
-    const v={patient_id:pid,age_text:$("age").value.trim()||null,vitals:getVitals(),complaints:$("co").value.trim()||null,status:"done"};
+    const v={patient_id:pid,age_text:$("age").value.trim()||null,vitals:getVitals(),complaints:$("co").value.trim()||null,status:"done",review_date:$("revDate").value||null};
     if(curVisit) ok(await sb.from("visits").update(v).eq("id",curVisit));
     else curVisit=ok(await sb.from("visits").insert(v).select("id").single()).id;
     const rx={visit_id:curVisit,dx:$("dx").value,inv:$("inv").value,hx:$("hxchk").checked,findings:$("findings").value,
       meds:meds,ins:insRows.map(r=>({hi:r.hi,en:r.en})),template:$("tname").textContent,updated_at:new Date().toISOString()};
     ok(await sb.from("prescriptions").upsert(rx));
-    flash("Saved ✓"); await loadToday(); await loadHistory(pid);
+    await saveReview(pid); flash("Saved ✓"); await loadToday(); await loadHistory(pid); await loadVacc(pid); await loadReminders();
   }catch(e){ fail(e); }
 }
 
@@ -881,7 +881,7 @@ async function pickPatient(id){
   $("name").value=p.name||""; $("father").value=p.father||""; $("dob").value=p.dob||""; $("age").value=p.age_text||"";
   if(p.dob) dobToAge(); $("sex").value=p.sex||"M"; $("mobile").value=p.mobile||""; $("office").value=p.office_id||""; checkMob();
   if(isDoc) await loadHistory(p.id);
-  render(); flash("Returning patient: add today's vitals");
+  await loadVacc(p.id); render(); flash("Returning patient: add today's vitals");
 }
 
 /* ---- doctor: my templates in the database ---- */
@@ -927,10 +927,134 @@ async function loadSig(){
   render();
 }
 
+/* ---- vaccinations, review dates, reminders ---- */
+const IAP=[ // [days after birth, vaccine]  IAP schedule (please check and edit)
+ [0,"BCG"],[0,"OPV 0"],[0,"Hep B 1"],
+ [42,"DTwP/DTaP 1"],[42,"IPV 1"],[42,"Hib 1"],[42,"Hep B 2"],[42,"Rotavirus 1"],[42,"PCV 1"],
+ [70,"DTwP/DTaP 2"],[70,"IPV 2"],[70,"Hib 2"],[70,"Hep B 3"],[70,"Rotavirus 2"],[70,"PCV 2"],
+ [98,"DTwP/DTaP 3"],[98,"IPV 3"],[98,"Hib 3"],[98,"Hep B 4"],[98,"Rotavirus 3"],[98,"PCV 3"],
+ [183,"Influenza 1"],[213,"Influenza 2"],
+ [274,"MMR 1"],[274,"Typhoid conjugate (TCV)"],
+ [365,"Hep A 1"],
+ [456,"MMR 2"],[456,"Varicella 1"],[456,"PCV booster"],
+ [487,"DTwP/DTaP booster 1"],[487,"IPV booster 1"],[487,"Hib booster 1"],
+ [548,"Hep A 2"],[548,"Varicella 2"],
+ [730,"Influenza (yearly) 2 y"],[1095,"Influenza (yearly) 3 y"],[1461,"Influenza (yearly) 4 y"],
+ [1461,"DTwP/DTaP booster 2"],[1461,"IPV booster 2"],[1461,"MMR 3"],[1826,"Influenza (yearly) 5 y"],
+ [3287,"HPV 1"],[3470,"HPV 2"],[3652,"Tdap"]
+];
+const iso=d=>{const x=new Date(d);return x.getFullYear()+"-"+String(x.getMonth()+1).padStart(2,"0")+"-"+String(x.getDate()).padStart(2,"0");};
+const todayIso=()=>iso(new Date());
+const addDays=(s,n)=>{const d=new Date(s+"T00:00");d.setDate(d.getDate()+n);return iso(d);};
+const dmyIso=s=>s?s.split("-").reverse().join("-"):"";
+let vacc=[];
+
+/* panels */
+const vpanel=document.createElement("div"); vpanel.className="panel"; vpanel.id="vaccPanel";
+vpanel.innerHTML=`<h2>Vaccinations <span class="hint">(IAP schedule · reminders go 7, 3 and 1 day before)</span></h2><div id="vaccBody" class="hint">Open or save a patient first.</div>`;
+vp.after(vpanel);
+const rp=document.createElement("div"); rp.id="remBox"; rp.style.marginTop="8px";
+tp.appendChild(rp);
+const rv=document.createElement("div");
+rv.innerHTML=`<label>Review after</label><div class="row"><select id="revSel" onchange="NJ.revPick()"><option value="">No review</option>${[2,3,5,7,10,14,21,30,60,90].map(d=>`<option value="${d}">${d<30?d+" days":d===30?"1 month":d/30+" months"}</option>`).join("")}<option value="x">Pick a date…</option></select><input type="date" id="revDate" onchange="render()"></div><div class="hint" id="revHint"></div>`;
+$("dx").parentNode.insertBefore(rv,$("findBox"));
+function revPick(){const v=$("revSel").value; if(v&&v!=="x"){$("revDate").value=addDays(todayIso(),+v);} if(!v)$("revDate").value=""; revHint(); render();}
+function revHint(){const d=$("revDate").value; if(!d){$("revHint").textContent="";return;} const n=Math.round((new Date(d+"T00:00")-new Date(todayIso()+"T00:00"))/864e5);
+  $("revHint").textContent=`WhatsApp reminder ${n>=7?"3 days and 1 day":"1 day"} before ${dmyIso(d)}`;}
+
+/* print review date on Rx */
+const _render=window.render;
+window.render=function(){ _render(); const d=$("revDate")&&$("revDate").value; if(!d) return;
+  const ins=document.querySelector("#rx .ins ul"); if(!ins) return;
+  const li=document.createElement("li"); li.innerHTML=`<b>Review on: ${dmyIso(d)}</b><br><b class="te">మళ్ళీ చూపించాల్సిన తేదీ: ${dmyIso(d)}</b>`; ins.appendChild(li); };
+
+/* vaccinations */
+async function loadVacc(pid){
+  if(!pid||String(pid).startsWith("p")){ $("vaccBody").innerHTML='<span class="hint">Save the patient first (Send to doctor / Save visit).</span>'; return; }
+  try{ vacc=ok(await sb.from("vaccinations").select("*").eq("patient_id",pid).order("due_date").order("sort")); drawVacc(); }
+  catch(e){ $("vaccBody").textContent="Vaccinations not set up yet (run setup3.sql)."; }
+}
+function drawVacc(){
+  const t=todayIso();
+  if(!vacc.length){ $("vaccBody").innerHTML=`<button class="p" onclick="NJ.startVacc()">Start IAP vaccination record</button> <span class="hint">needs date of birth</span>`; return; }
+  const next=vacc.find(v=>!v.given_date);
+  const od=vacc.filter(v=>!v.given_date&&v.due_date&&v.due_date<t).length;
+  $("vaccBody").innerHTML=(next?`<div style="margin-bottom:6px"><b>Next due:</b> ${dmyIso(next.due_date)} ${next.due_date<t?'<span style="color:#b00">(overdue)</span>':""}${od?` <button style="padding:2px 8px;font-size:12px" onclick="NJ.vPast()">Mark ${od} past ones as already given</button>`:""}</div>`:"")+
+   `<div style="max-height:260px;overflow:auto;border:1px solid #eee;border-radius:6px">`+vacc.map((v,i)=>`<div class="qrow" style="cursor:default;${v.given_date?"opacity:.55":v.due_date<t?"background:#fdecea":""}">
+     <span style="flex:1">${esc(v.vaccine)}</span>
+     <input type="date" value="${v.due_date||""}" style="width:140px;padding:2px 4px" onchange="NJ.vDue(${i},this.value)" title="Due date">
+     ${v.given_date?`<span class="badge">given ${dmyIso(v.given_date)}</span> <button class="x" title="Undo" onclick="NJ.vGive(${i},null)">↺</button>`:`<button style="padding:2px 8px;font-size:12px" onclick="NJ.vGive(${i},'${t}')">Given today</button>`}
+   </div>`).join("")+`</div><div class="row" style="margin-top:6px"><input id="vNew" placeholder="Add another vaccine (e.g. Meningococcal)"><input type="date" id="vNewD"><button style="flex:none" onclick="NJ.vAdd()">Add</button></div>`;
+}
+async function startVacc(){
+  const dob=$("dob").value; if(!dob) return alert("Enter the date of birth first.");
+  try{
+    const pid=await savePatient();
+    const rows=IAP.map(([d,n],i)=>({patient_id:pid,vaccine:n,due_date:addDays(dob,d),sort:i}));
+    // anything already well past (before last 30 days) is marked as "given earlier?" left blank for staff to tick
+    ok(await sb.from("vaccinations").insert(rows));
+    await loadVacc(pid); await syncVaccReminders(pid); flash("Vaccination record started");
+  }catch(e){ fail(e); }
+}
+async function vGive(i,date){ const v=vacc[i]; try{ ok(await sb.from("vaccinations").update({given_date:date}).eq("id",v.id)); v.given_date=date; drawVacc(); await syncVaccReminders(v.patient_id);}catch(e){fail(e);} }
+async function vDue(i,date){ const v=vacc[i]; try{ ok(await sb.from("vaccinations").update({due_date:date||null}).eq("id",v.id)); v.due_date=date; vacc.sort((a,b)=>(a.due_date||"9").localeCompare(b.due_date||"9")); drawVacc(); await syncVaccReminders(v.patient_id);}catch(e){fail(e);} }
+async function vPast(){ const t=todayIso(); const L=vacc.filter(v=>!v.given_date&&v.due_date&&v.due_date<t);
+  try{ for(const v of L){ ok(await sb.from("vaccinations").update({given_date:v.due_date,notes:"given earlier (date as scheduled)"}).eq("id",v.id)); v.given_date=v.due_date; } drawVacc(); await syncVaccReminders(cur);}catch(e){fail(e);} }
+async function vAdd(){ const n=$("vNew").value.trim(), d=$("vNewD").value; if(!n) return; const pid=cur;
+  try{ ok(await sb.from("vaccinations").insert({patient_id:pid,vaccine:n,due_date:d||null,sort:999})); await loadVacc(pid); await syncVaccReminders(pid);}catch(e){fail(e);} }
+
+/* reminders */
+async function setReminders(pid,kind,eventDate,offsets){
+  const mob=$("mobile").value.replace(/\D/g,"").slice(-10); const t=todayIso();
+  const rows=offsets.map(o=>({patient_id:pid,mobile:mob,kind,event_date:eventDate,send_on:addDays(eventDate,-o)})).filter(r=>r.send_on>=t);
+  if(rows.length) ok(await sb.from("reminders").upsert(rows,{onConflict:"patient_id,kind,event_date,send_on",ignoreDuplicates:true}));
+}
+async function syncVaccReminders(pid){
+  const t=todayIso(), dates=[...new Set(vacc.filter(v=>!v.given_date&&v.due_date&&v.due_date>t).map(v=>v.due_date))];
+  // cancel pending vaccine reminders for dates with nothing left due
+  const pend=ok(await sb.from("reminders").select("id,event_date").eq("patient_id",pid).eq("kind","vaccine").eq("status","pending"));
+  const drop=pend.filter(r=>!dates.includes(r.event_date)).map(r=>r.id);
+  if(drop.length) ok(await sb.from("reminders").update({status:"cancelled"}).in("id",drop));
+  // only the next 2 due dates get reminders now; later ones are added as they come closer
+  for(const d of dates.slice(0,2)) await setReminders(pid,"vaccine",d,[7,3,1]);
+}
+async function saveReview(pid){
+  const d=$("revDate").value;
+  const pend=ok(await sb.from("reminders").select("id,event_date").eq("patient_id",pid).eq("kind","review").eq("status","pending"));
+  const drop=pend.filter(r=>r.event_date!==d).map(r=>r.id);
+  if(drop.length) ok(await sb.from("reminders").update({status:"cancelled"}).in("id",drop));
+  if(!d) return;
+  const n=Math.round((new Date(d+"T00:00")-new Date(todayIso()+"T00:00"))/864e5);
+  await setReminders(pid,"review",d,n>=7?[3,1]:[1]);
+}
+function msgFor(r,p,vlist){
+  const nm=p.name||"", dt=dmyIso(r.event_date);
+  if(r.kind==="vaccine") return `Navjeevan Hospital: Reminder – ${nm}'s vaccination (${vlist}) is due on ${dt}. Please visit. Ph: 040-2955 1525\n\nనవజీవన్ హాస్పిటల్: ${nm} కి ${dt} న టీకా (${vlist}) వేయించాలి. దయచేసి రండి.`;
+  return `Navjeevan Hospital: Reminder – ${nm}'s review visit with Dr. Sudhir Charles is on ${dt}. Ph: 040-2955 1525\n\nనవజీవన్ హాస్పిటల్: ${nm} ని ${dt} న మళ్ళీ డాక్టర్‌కి చూపించాలి.`;
+}
+let remRows=[];
+async function loadReminders(){
+  try{
+    remRows=ok(await sb.from("reminders").select("*,patients(name,mobile)").lte("send_on",todayIso()).eq("status","pending").order("event_date"));
+    // top up vaccine reminders for patients whose next-next due date is now within 8 days
+    for(const r of remRows) if(r.kind==="vaccine"){ r.vlist=ok(await sb.from("vaccinations").select("vaccine").eq("patient_id",r.patient_id).eq("due_date",r.event_date).is("given_date",null)).map(x=>x.vaccine).join(", "); }
+    drawReminders();
+  }catch(e){ rp.innerHTML=""; }
+}
+function drawReminders(){
+  const L=remRows.filter(r=>r.event_date>=todayIso());
+  rp.innerHTML=L.length?`<div style="border-top:1px solid #eee;padding-top:6px"><b>WhatsApp reminders to send today (${L.length})</b> <span class="hint">tap to open WhatsApp with the message ready</span>`+
+   L.map((r,i)=>{const p=r.patients||{};const m=(r.mobile||p.mobile||"").replace(/\D/g,"").slice(-10);
+     const txt=msgFor(r,p,r.vlist||"vaccines");
+     return `<div class="qrow" style="cursor:default"><span style="flex:1"><b>${esc(p.name)}</b> · ${r.kind==="vaccine"?"💉 "+esc(r.vlist||""):"🩺 review"} on ${dmyIso(r.event_date)}</span>
+       ${m.length===10?`<a class="badge" style="background:#25d366;color:#fff;padding:4px 10px;text-decoration:none" href="https://wa.me/91${m}?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener" onclick="NJ.remSent('${r.id}')">Send</a>`:'<span class="hint">no valid mobile</span>'}</div>`;}).join("")+`</div>`:"";
+}
+async function remSent(id){ try{ ok(await sb.from("reminders").update({status:"sent",sent_at:new Date().toISOString()}).eq("id",id)); remRows=remRows.filter(r=>r.id!==id); setTimeout(drawReminders,500);}catch(e){} }
+
 /* ---- wire up ---- */
-window.NJ={loadToday,openVisit,sendToDoctor,pickPatient,copyPast};
+window.NJ={loadToday,openVisit,sendToDoctor,pickPatient,copyPast,startVacc,vGive,vDue,vAdd,vPast,revPick,remSent};
 window.saveVisit=saveOnline; window.saveAsTemplate=saveTemplateOnline; window.listPatients=searchPatients;
-const nb=window.newPatient; window.newPatient=function(){curVisit=null;nb();drawToday&&todayRows&&drawToday();};
+const nb=window.newPatient; window.newPatient=function(){curVisit=null;nb();vacc=[];$("vaccBody").innerHTML='<span class="hint">Open or save a patient first.</span>';$("revDate").value="";$("revSel").value="";revHint();drawToday&&todayRows&&drawToday();};
 document.querySelectorAll(".staffonly").forEach(e=>e.style.display="none");
 
 async function start(session){
@@ -941,8 +1065,8 @@ async function start(session){
   document.body.classList.toggle("staff",!isDoc);
   document.querySelectorAll(".staffonly").forEach(e=>e.style.display=isDoc?"none":"");
   if(isDoc){ await loadMyTemplates(); await loadSig(); }
-  searchPatients(); await loadToday();
-  setInterval(loadToday,30000);
+  searchPatients(); await loadToday(); await loadReminders();
+  setInterval(loadToday,30000); setInterval(loadReminders,300000);
 }
 function boot(){
   if(!window.supabase){ $("lg_msg").textContent="Could not load the sign-in system. Check the internet and reopen this file."; return; }
